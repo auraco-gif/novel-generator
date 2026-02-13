@@ -1,0 +1,55 @@
+# 小说生成配置文件
+
+novel:
+  # 主角设定
+  protagonist:
+    name: "李明"
+    personality: "内向但坚韧，富有正义感，面对困难不轻易放弃"
+    background: "普通高中生，家境一般，成绩中等，热爱阅读"
+    age: 17
+  
+  # 核心剧情成长线
+  plot_arc: |
+    李明是一名普通的高中生，某天意外获得了能够感知他人情绪的特殊能力。
+    起初他对这个能力感到困扰，但逐渐发现这个能力可以帮助身边的人。
+    在使用能力的过程中，他遇到了同样拥有特殊能力的其他人，并发现一个隐藏的组织正在追踪他们。
+    李明需要在保护自己和朋友的同时，揭开这个组织的秘密，并最终成长为能够掌控自己命运的人。
+  
+  # 叙事风格
+  narrative_style:
+    perspective: "第一人称"  # 第一人称/第三人称/全知视角
+    tone: "现代都市，轻度悬疑，青春成长"
+    pacing: "节奏适中，重视心理描写和情感变化"
+    language_style: "平实流畅，贴近青少年语言习惯，适当使用内心独白"
+    
+  # 风格示例（可选，用于保持风格一致性）
+  style_examples: |
+    "我站在教室门口，犹豫着要不要进去。周围同学的情绪像潮水一样涌来——焦虑、兴奋、疲惫，各种情绪交织在一起，让我的头隐隐作痛。我深吸一口气，试图将这些情绪隔绝在外。"
+    
+    "这个能力就像是一把双刃剑。有时候，我能察觉到别人隐藏的善意；但更多时候，我不得不承受那些负面情绪的重压。我开始怀疑，这究竟是一份礼物，还是一个诅咒。"
+  
+  # 章节设置
+  total_chapters: 2
+  words_per_chapter: 3000  # 每章目标字数
+  chapter_title_style: "简洁有力，带有象征意味"  # 章节标题风格
+
+# OpenAI API 配置
+openai:
+  api_key: "${OPENAI_API_KEY}"  # 建议使用环境变量
+  model: "gpt-4-turbo-preview"  # 可选: gpt-4-turbo-preview, gpt-3.5-turbo-16k
+  temperature: 0.7
+  max_retries: 3  # API调用失败时的重试次数
+
+# 输出设置
+output:
+  chapter_cards_dir: "output/chapter_cards"
+  chapters_dir: "output/chapters"
+  encoding: "utf-8"
+  chapter_filename_format: "第{:02d}章-{}.md"  # 格式: 第01章-标题.md
+
+# 高级设置
+advanced:
+  enable_context_memory: true  # 是否在生成新章节时传入上一章摘要
+  context_summary_length: 250  # 上一章摘要的字数
+  style_consistency_check: true  # 是否进行风格一致性检查
+  auto_save_progress: true  # 是否自动保存进度

@@ -1,0 +1,58 @@
+你需要为一部共{total_chapters}章的小说规划详细的章节大纲。
+
+## 小说基本信息
+
+### 主要角色
+{characters_info}
+
+### 角色关系
+{relationships_info}
+
+### 整体剧情
+{plot_arc}
+
+### 叙事风格
+{narrative_style}
+
+## 任务要求
+请为这部小说的所有{total_chapters}章生成详细的章卡（chapter cards）。每个章卡需要包含以下信息：
+
+1. chapter_number: 章节编号（1到{total_chapters}）
+2. title: 章节标题（{chapter_title_style}）
+3. plot_summary: 本章核心剧情概要（100-200字）
+4. scene_description: 主要场景描述（具体的时间、地点、环境氛围）
+5. character_state: 本章涉及的主要角色及其状态变化（哪些角色出场，状态如何变化）
+6. emotional_tone: 本章的情绪基调（如：紧张、欢快、忧郁、平静等）
+7. key_events: 本章的关键事件列表（3-5个要点）
+8. style_notes: 写作时的风格注意事项
+9. participating_characters: 本章出场的角色ID列表（如：["li_ming", "zhang_wei", "wang_xue"]）
+
+## 规划原则
+1. **整体连贯**：章节之间要有清晰的逻辑联系和情节推进
+2. **节奏把控**：合理安排高潮、低谷和过渡章节
+3. **人物成长**：主角的成长要循序渐进、有理有据
+4. **冲突设置**：每章要有明确的冲突点或故事张力
+5. **伏笔铺设**：适当设置伏笔，为后续情节做铺垫
+6. **起承转合**：每章要有完整的起承转合结构
+
+## 输出格式
+请以JSON数组格式返回所有章卡，结构如下：
+
+```json
+[
+  {{
+    "chapter_number": 1,
+    "title": "章节标题",
+    "plot_summary": "本章剧情概要...",
+    "scene_description": "场景描述...",
+    "character_state": "人物状态...",
+    "emotional_tone": "情绪基调",
+    "key_events": ["事件1", "事件2", "事件3"],
+    "style_notes": "风格注意事项...",
+    "participating_characters": ["角色id1", "角色id2"]
+  }},
+  ...
+]
+```
+
+请确保JSON格式正确，可以直接解析。现在请开始规划全部{total_chapters}章的章卡。
