@@ -79,10 +79,23 @@ class ChapterPlanner:
         
         print("正在调用OpenAI API生成章卡...")
         
+        # 计算max_tokens，不超过模型限制（4096）
+        # 对于大量章节，使用固定的合理值
+        requested_tokens = self.novel_config['total_chapters'] * 500
+        # 限制在4000以内（留出一些缓冲）
+        max_tokens = min(requested_tokens, 4000)
+        
+        # 如果章节数量过多，给出警告
+        if self.novel_config['total_chapters'] > 8 and requested_tokens > 4000:
+            print(f"⚠️  警告：章节数({self.novel_config['total_chapters']})较多，模型输出可能被截断。")
+            print(f"   建议：1) 改用 gpt-3.5-turbo-16k 模型")
+            print(f"        2) 或分批生成，如：--start 1 --end 10")
+        
         try:
+            
             chapter_cards = self.client.chat_completion_with_json(
                 messages=messages,
-                max_tokens=self.novel_config['total_chapters'] * 500  # 每章约500 tokens
+                max_tokens=max_tokens
             )
             
             # 验证返回的数据
@@ -240,7 +253,9 @@ class ChapterPlanner:
 
 
 def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper, 
-                            openai_client: OpenAIClient) -> List[Dict]:
+                            openai_client: OpenAIClient, 
+                            start_chapter: int = 1, 
+                            end_chapter: int = None) -> List[Dict]:
     """
     生成并保存章卡的便捷函数
     
@@ -248,19 +263,59 @@ def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper,
         config: 配置字典
         style_keeper: 风格管理器
         openai_client: OpenAI客户端
+        start_chapter: 起始章节（默认为1）
+        end_chapter: 结束章节（默认为总章数）
         
     Returns:
         章卡列表
     """
-    planner = ChapterPlanner(config, style_keeper, openai_client)
+    # 创建临时配置，调整章节数以支持分批生成
+    temp_config = config.copy()
+    original_total = config['novel']['total_chapters']
+    
+    if end_chapter is None:
+        end_chapter = original_total
+    
+    # 验证章节范围
+    if start_chapter < 1 or end_chapter > original_total or start_chapter > end_chapter:
+        raise ValueError(f"章节范围无效: {start_chapter}-{end_chapter}，总章节数: {original_total}")
+    
+    # 如果是分批生成，调整配置中的总章节数
+    if start_chapter != 1 or end_chapter != original_total:
+        print(f"📖 分批生成模式：生成第 {start_chapter}-{end_chapter} 章的章卡")
+        print(f"   （总章节数: {original_total}章）")
+        
+        # 修改提示词，说明这是分批生成
+        temp_config['novel'] = temp_config['novel'].copy()
+        plot_arc = temp_config['novel'].get('plot_arc', '')
+        temp_config['novel']['plot_arc'] = f"""
+【分批生成说明】
+本次生成第 {start_chapter}-{end_chapter} 章（共 {original_total} 章）
+
+{plot_arc}
+"""
+        # 临时调整章节数为当前批次
+        temp_config['novel']['total_chapters'] = end_chapter - start_chapter + 1
+    
+    planner = ChapterPlanner(temp_config, style_keeper, openai_client)
     
     # 生成章卡
     chapter_cards = planner.generate_chapter_cards()
     
-    # 验证章卡
-    if planner.validate_chapter_cards(chapter_cards):
-        # 保存章卡
-        planner.save_chapter_cards(chapter_cards)
-        return chapter_cards
-    else:
-        raise ValueError("章卡验证失败，请检查生成的章卡")
+    # 调整章节编号（如果不是从第1章开始）
+    if start_chapter != 1:
+        for i, card in enumerate(chapter_cards):
+            card['chapter_number'] = start_chapter + i
+    
+    # 保存章卡（单独保存）
+    cards_dir = config['output']['chapter_cards_dir']
+    encoding = config['output']['encoding']
+    
+    for card in chapter_cards:
+        chapter_num = card['chapter_number']
+        card_path = os.path.join(cards_dir, f"chapter_{chapter_num:02d}.json")
+        save_json(card, card_path, encoding=encoding)
+        print(f"✓ 章卡已保存: {card_path}")
+    
+    print(f"✓ 已生成并保存 {len(chapter_cards)} 个章卡")
+    return chapter_cards

@@ -224,7 +224,11 @@ def main():
             print("=" * 70)
             print("任务: 生成章卡")
             print("=" * 70)
-            generate_and_save_cards(config, style_keeper, openai_client)
+            
+            # 支持章卡分批生成
+            start = args.start if args.start else 1
+            end = args.end if args.end else None
+            generate_and_save_cards(config, style_keeper, openai_client, start, end)
             
         elif args.write_only:
             # 仅生成内容
@@ -253,7 +257,11 @@ def main():
             # 步骤1: 生成章卡
             print("\n【步骤 1/2】生成章卡")
             print("-" * 70)
-            generate_and_save_cards(config, style_keeper, openai_client)
+            
+            # 支持章卡分批生成
+            start = args.start if args.start else 1
+            end = args.end if args.end else None
+            generate_and_save_cards(config, style_keeper, openai_client, start, end)
             
             # 步骤2: 生成内容
             print("\n【步骤 2/2】生成章节内容")

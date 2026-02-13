@@ -90,11 +90,17 @@ class ChapterWriter:
         if os.path.exists(all_cards_file):
             return load_json(all_cards_file)
         else:
-            # 如果不存在all_chapters.json，逐个加载
+            # 如果不存在all_chapters.json，逐个加载实际存在的章卡文件
             total_chapters = self.novel_config['total_chapters']
             cards = []
             for i in range(1, total_chapters + 1):
-                cards.append(self.load_chapter_card(i))
+                card_file = os.path.join(cards_dir, f"chapter_{i:02d}.json")
+                if os.path.exists(card_file):
+                    # 只加载存在的章卡文件
+                    cards.append(self.load_chapter_card(i))
+                else:
+                    # 如果章卡不存在，停止加载（假设章卡是连续的）
+                    break
             return cards
     
     def generate_chapter_content(self, chapter_card: Dict, 
@@ -274,12 +280,26 @@ class ChapterWriter:
         # 加载所有章卡
         all_cards = self.load_all_chapter_cards()
         
+        if len(all_cards) == 0:
+            raise ValueError("未找到任何章卡文件，请先生成章卡（使用 --cards-only）")
+        
         if end_chapter is None:
             end_chapter = len(all_cards)
         
         # 确保范围有效
         start_chapter = max(1, start_chapter)
         end_chapter = min(end_chapter, len(all_cards))
+        
+        # 检查所需章卡是否存在
+        if start_chapter > len(all_cards):
+            raise ValueError(
+                f"起始章节({start_chapter})超出已有章卡范围(1-{len(all_cards)})。\n"
+                f"提示：请先生成第{start_chapter}-{end_chapter}章的章卡。"
+            )
+        
+        if end_chapter > len(all_cards):
+            print(f"⚠️  警告：结束章节({end_chapter})超出已有章卡({len(all_cards)})，将只生成到第{len(all_cards)}章")
+            end_chapter = len(all_cards)
         
         print(f"\n开始生成章节内容 (第{start_chapter}章 到 第{end_chapter}章)...")
         
