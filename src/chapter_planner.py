@@ -4,8 +4,8 @@
 """
 
 import os
-from typing import Dict, List
-from .utils import OpenAIClient, load_text, save_json, ensure_dir, print_summary
+from typing import Dict, List, Optional, Any
+from .utils import OpenAIClient, load_text, save_json, ensure_dir, print_summary, load_json
 from .style_keeper import StyleKeeper
 
 
@@ -79,17 +79,28 @@ class ChapterPlanner:
         
         print("正在调用OpenAI API生成章卡...")
         
-        # 计算max_tokens，不超过模型限制（4096）
-        # 对于大量章节，使用固定的合理值
-        requested_tokens = self.novel_config['total_chapters'] * 500
-        # 限制在4000以内（留出一些缓冲）
-        max_tokens = min(requested_tokens, 4000)
+        # 计算 max_tokens（不同模型的 completion 上限不同）
+        # 章卡字段变多后，每章需要更多输出预算；避免被截断导致 JSON 解析失败
+        per_chapter_tokens = 900  # 经验值：含 bridge/opening/hook/threads 等字段
+        requested_tokens = self.novel_config['total_chapters'] * per_chapter_tokens
+
+        # 模型上限（保守策略：gpt-4* 维持 4k，gpt-5* 允许更高，减少“只推理不输出”）
+        model_name = getattr(self.client, "model", "") or ""
+        model_lower = model_name.lower()
+        if model_lower.startswith("gpt-4"):
+            completion_limit = 4000
+        else:
+            # 对 gpt-5* / 其他模型，给更高上限；仍建议分批 3-5 章避免超长输出
+            completion_limit = 12000
+
+        # 小批次也给足预算（否则容易在字符串中途被截断）
+        max_tokens = min(max(requested_tokens, 1600), completion_limit)
         
         # 如果章节数量过多，给出警告
-        if self.novel_config['total_chapters'] > 8 and requested_tokens > 4000:
-            print(f"⚠️  警告：章节数({self.novel_config['total_chapters']})较多，模型输出可能被截断。")
-            print(f"   建议：1) 改用 gpt-3.5-turbo-16k 模型")
-            print(f"        2) 或分批生成，如：--start 1 --end 10")
+        if self.novel_config['total_chapters'] > 5 and requested_tokens > 4000:
+            print(f"⚠️  警告：本批章节数({self.novel_config['total_chapters']})较多，章卡字段较丰富，输出可能被截断。")
+            print(f"   建议：1) 将章卡分批改为每批 3-5 章，例如：--start 11 --end 15")
+            print(f"        2) 或改用更大上下文/更稳 JSON 的模型")
         
         try:
             
@@ -108,6 +119,95 @@ class ChapterPlanner:
         except Exception as e:
             print(f"✗ 生成章卡失败: {str(e)}")
             raise
+
+    def generate_single_chapter_card(
+        self,
+        chapter_number: int,
+        total_chapters: int,
+        prev_card: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        逐章生成单个章卡（更稳：避免一次输出长数组导致截断/重复字段/JSON损坏）
+        """
+        characters_info = self._format_characters_info()
+        relationships_info = self._format_relationships_info()
+        narrative_style = self.novel_config['narrative_style']
+        style_desc = f"{narrative_style['perspective']}，{narrative_style['tone']}"
+        chapter_title_style = self.novel_config.get('chapter_title_style', '简洁有力')
+
+        prev_hint = ""
+        if prev_card:
+            prev_hint = f"""
+### 上一章章卡摘要（用于承接）
+- 上一章标题：{prev_card.get('title', '')}
+- 上一章结尾钩子：{prev_card.get('ending_hook', '')}
+- 上一章未解线索：{prev_card.get('unresolved_threads', [])}
+"""
+
+        user_prompt = f"""
+你正在为一部小说生成“单章章卡”。这是第 {chapter_number} 章（全书共 {total_chapters} 章）。
+
+## 小说基本信息
+### 主要角色
+{characters_info}
+
+### 角色关系
+{relationships_info}
+
+### 整体剧情（总纲）
+{self.novel_config.get('plot_arc','')}
+
+### 叙事风格
+{style_desc}
+
+### 章节标题风格
+{chapter_title_style}
+
+{prev_hint}
+
+## 任务要求（只生成本章）
+只输出一个 JSON 对象（不是数组），字段必须包含并且每个字段只出现一次：
+- chapter_number (必须等于 {chapter_number})
+- title
+- plot_summary (不超过 250 字)
+- scene_description
+- character_state
+- emotional_tone
+- key_events (数组，3-5条)
+- style_notes
+- participating_characters (角色ID数组)
+- bridge_from_prev (1-3句，承接上一章结尾画面/未解点)
+- opening_strategy (从：对话/动作/系统提示/群聊/内心OS/反常识 中选一种并说明怎么开场)
+- ending_hook (1-2句，强钩子，推动读者看下一章；避免总结式)
+- unresolved_threads (数组，1-3条)
+- introduced_characters (数组，可为空)
+- introduced_character_notes (对象，可为空)
+- continuity_guardrails (数组，1-3条硬约束)
+- introduced_npcs (数组，可为空；NPC需包含 name/role/purpose)
+
+硬性规则：
+1) 只输出 JSON，不要输出任何解释，不要输出 ```json 代码块标记
+2) 不要重复字段名
+3) 不要截断字符串，确保引号/括号闭合
+"""
+
+        system_prompt = self.style_keeper.get_system_prompt(task_type="planning")
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        # 单章章卡输出预算：给足，避免截断
+        model_name = getattr(self.client, "model", "") or ""
+        if str(model_name).lower().startswith("gpt-4"):
+            max_tokens = 1800
+        else:
+            max_tokens = 4500
+
+        card = self.client.chat_completion_with_json(messages=messages, max_tokens=max_tokens)
+        if not isinstance(card, dict):
+            raise ValueError("单章章卡返回的不是JSON对象")
+        return card
     
     def _build_user_prompt(self) -> str:
         """构建用户提示词（多角色版本）"""
@@ -222,10 +322,17 @@ class ChapterPlanner:
         Returns:
             是否验证通过
         """
+        # 基础必需字段（保持向后兼容：旧章卡至少要有这些）
         required_fields = [
-            'chapter_number', 'title', 'plot_summary', 
-            'scene_description', 'character_state', 
-            'emotional_tone', 'key_events', 'style_notes'
+            'chapter_number',
+            'title',
+            'plot_summary',
+            'scene_description',
+            'character_state',
+            'emotional_tone',
+            'key_events',
+            'style_notes',
+            'participating_characters',
         ]
         
         if not isinstance(chapter_cards, list):
@@ -242,11 +349,44 @@ class ChapterPlanner:
             if missing_fields:
                 print(f"✗ 第{i}章章卡缺少字段: {', '.join(missing_fields)}")
                 return False
+
+            # 兼容新字段：缺失时补默认值（不影响旧配置/旧章卡）
+            card.setdefault('bridge_from_prev', '')
+            card.setdefault('opening_strategy', '')
+            card.setdefault('ending_hook', '')
+            card.setdefault('unresolved_threads', [])
+            card.setdefault('introduced_characters', [])
+            card.setdefault('introduced_character_notes', {})
+            card.setdefault('continuity_guardrails', [])
+            card.setdefault('introduced_npcs', [])
+
+            # 规范化类型，避免后续写作阶段读取异常
+            if not isinstance(card.get('key_events', []), list):
+                card['key_events'] = [str(card['key_events'])]
+            if not isinstance(card.get('participating_characters', []), list):
+                card['participating_characters'] = [str(card['participating_characters'])]
+            if not isinstance(card.get('unresolved_threads', []), list):
+                card['unresolved_threads'] = [str(card['unresolved_threads'])]
+            if not isinstance(card.get('introduced_characters', []), list):
+                card['introduced_characters'] = [str(card['introduced_characters'])]
+            if not isinstance(card.get('continuity_guardrails', []), list):
+                card['continuity_guardrails'] = [str(card['continuity_guardrails'])]
+            if not isinstance(card.get('introduced_character_notes', {}), dict):
+                card['introduced_character_notes'] = {}
+            if not isinstance(card.get('introduced_npcs', []), list):
+                card['introduced_npcs'] = []
             
             # 检查章节编号连续性
             if card['chapter_number'] != i:
                 print(f"✗ 第{i}章章卡的编号错误: {card['chapter_number']}")
                 return False
+
+            # 简单一致性检查：introduced_characters 应该是 participating_characters 的子集
+            introduced = set(card.get('introduced_characters', []) or [])
+            participating = set(card.get('participating_characters', []) or [])
+            if introduced and not introduced.issubset(participating):
+                diff = ", ".join(sorted(introduced - participating))
+                print(f"⚠️  第{i}章提示：introduced_characters 不在 participating_characters 中：{diff}")
         
         print("✓ 章卡验证通过")
         return True
@@ -269,48 +409,40 @@ def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper,
     Returns:
         章卡列表
     """
-    # 创建临时配置，调整章节数以支持分批生成
-    temp_config = config.copy()
     original_total = config['novel']['total_chapters']
-    
+
     if end_chapter is None:
         end_chapter = original_total
-    
+
     # 验证章节范围
     if start_chapter < 1 or end_chapter > original_total or start_chapter > end_chapter:
         raise ValueError(f"章节范围无效: {start_chapter}-{end_chapter}，总章节数: {original_total}")
-    
-    # 如果是分批生成，调整配置中的总章节数
-    if start_chapter != 1 or end_chapter != original_total:
-        print(f"📖 分批生成模式：生成第 {start_chapter}-{end_chapter} 章的章卡")
-        print(f"   （总章节数: {original_total}章）")
-        
-        # 修改提示词，说明这是分批生成
-        temp_config['novel'] = temp_config['novel'].copy()
-        plot_arc = temp_config['novel'].get('plot_arc', '')
-        temp_config['novel']['plot_arc'] = f"""
-【分批生成说明】
-本次生成第 {start_chapter}-{end_chapter} 章（共 {original_total} 章）
 
-{plot_arc}
-"""
-        # 临时调整章节数为当前批次
-        temp_config['novel']['total_chapters'] = end_chapter - start_chapter + 1
-    
-    planner = ChapterPlanner(temp_config, style_keeper, openai_client)
-    
-    # 生成章卡
-    chapter_cards = planner.generate_chapter_cards()
-    
-    # 调整章节编号（如果不是从第1章开始）
-    if start_chapter != 1:
-        for i, card in enumerate(chapter_cards):
-            card['chapter_number'] = start_chapter + i
-    
-    # 保存章卡（单独保存）
+    print(f"📖 分批生成模式：生成第 {start_chapter}-{end_chapter} 章的章卡")
+    print(f"   （总章节数: {original_total}章）")
+
+    planner = ChapterPlanner(config, style_keeper, openai_client)
+
+    # 逐章生成更稳：每章输出一个 JSON 对象，避免长数组截断/重复字段
+    chapter_cards: List[Dict] = []
     cards_dir = config['output']['chapter_cards_dir']
     encoding = config['output']['encoding']
+    ensure_dir(cards_dir)
+
+    for ch in range(start_chapter, end_chapter + 1):
+        prev_card = None
+        prev_path = os.path.join(cards_dir, f"chapter_{ch-1:02d}.json")
+        if ch > 1 and os.path.exists(prev_path):
+            try:
+                prev_card = load_json(prev_path, encoding=encoding)
+            except Exception:
+                prev_card = None
+
+        print(f"正在生成第{ch}章章卡...")
+        card = planner.generate_single_chapter_card(chapter_number=ch, total_chapters=original_total, prev_card=prev_card)
+        chapter_cards.append(card)
     
+    # 保存章卡（单独保存）
     for card in chapter_cards:
         chapter_num = card['chapter_number']
         card_path = os.path.join(cards_dir, f"chapter_{chapter_num:02d}.json")

@@ -15,7 +15,7 @@
 {narrative_style}
 
 ## 任务要求
-请为这部小说的所有{total_chapters}章生成详细的章卡（chapter cards）。每个章卡需要包含以下信息：
+请为这部小说的所有{total_chapters}章生成详细的章卡（chapter cards）。每个章卡需要包含以下信息（越具体越好，便于后续写作时保持连贯性与网文节奏）：
 
 1. chapter_number: 章节编号（1到{total_chapters}）
 2. title: 章节标题（{chapter_title_style}）
@@ -26,6 +26,24 @@
 7. key_events: 本章的关键事件列表（3-5个要点）
 8. style_notes: 写作时的风格注意事项
 9. participating_characters: 本章出场的角色ID列表（如：["li_ming", "zhang_wei", "wang_xue"]）
+10. bridge_from_prev: 与上一章的承接方式（1-3句，明确承接“上一章结尾的最后画面/未解点”并自然过渡到本章场景）
+11. opening_strategy: 本章开头的写法策略（从下列中选一个并写清楚怎么开场）
+    - 对话开场（先抛一句有冲突/反差的台词）
+    - 动作开场（从一个具体动作/事故切入）
+    - 系统提示开场（【叮——】或任务倒计时）
+    - 群聊/消息开场（用几条短消息营造氛围）
+    - 内心OS开场（吐槽/崩溃/理工梗自嘲）
+    - 反常识开场（先给结论/问题，再回溯解释）
+12. ending_hook: 本章结尾的“钩子/悬念”（1-2句，必须能强烈驱动读者想看下一章；例如：新任务/新冲突/倒计时/误会升级/关键消息）
+13. unresolved_threads: 本章结束时仍未解决、需要带到后续的线索/矛盾（1-3条）
+14. introduced_characters: 本章“新登场/久别重逢”的角色ID列表（没有则为空数组）
+15. introduced_character_notes: 对 introduced_characters 的一句话介绍（字典：角色ID -> 一句话，帮助写作时自然带出）
+16. continuity_guardrails: 连贯性护栏（1-3条硬约束，例如：某人物此章必须在场/必须缺席；某道具/某群必须被提到；本章必须承接上一章情绪基调等）
+
+### 重要约束（避免跳跃与断裂）
+- **不允许“凭空新增主要人物”**：除非是路人/店员/护士等一次性NPC。若必须出现NPC，请在本章额外输出字段 `introduced_npcs`，每个NPC包含 name/role/出现目的（1句话）。
+- **人物出场必须有理由**：任何非上一章已在场的角色出场，都要在 `bridge_from_prev` 或 `continuity_guardrails` 里给出“怎么来/为什么来”的自然解释。
+- **每章都要留钩子**：`ending_hook` 必须具体，避免空泛总结/日记式收尾。
 
 ## 规划原则
 1. **整体连贯**：章节之间要有清晰的逻辑联系和情节推进
@@ -36,7 +54,13 @@
 6. **起承转合**：每章要有完整的起承转合结构
 
 ## 输出格式
-请以JSON数组格式返回所有章卡，结构如下：
+请以JSON数组格式返回所有章卡（直接输出 JSON，本段落只是示例结构）。严禁输出解释性文字。
+
+硬性规则：
+- 只输出 JSON（不要输出 ```json 代码块标记）
+- 每个字段只出现一次（不要重复 plot_summary / scene_description 等字段）
+- 所有字符串必须闭合，引号/括号必须完整
+- 字段内容尽量精炼：`plot_summary` 不超过 250 字，`bridge_from_prev`/`ending_hook` 不超过 60 字
 
 ```json
 [
@@ -49,7 +73,23 @@
     "emotional_tone": "情绪基调",
     "key_events": ["事件1", "事件2", "事件3"],
     "style_notes": "风格注意事项...",
-    "participating_characters": ["角色id1", "角色id2"]
+    "participating_characters": ["角色id1", "角色id2"],
+    "bridge_from_prev": "承接上一章结尾的最后画面/未解点，过渡到本章场景...",
+    "opening_strategy": "系统提示开场：用【叮——】+倒计时，直接把读者拉进任务压力...",
+    "ending_hook": "结尾抛出下一章的新任务/冲突/关键消息，形成悬念...",
+    "unresolved_threads": ["未解决线索1", "未解决线索2"],
+    "introduced_characters": ["新登场角色id1"],
+    "introduced_character_notes": {{
+      "新登场角色id1": "一句话介绍，帮助写作自然带出"
+    }},
+    "continuity_guardrails": ["护栏1", "护栏2"],
+    "introduced_npcs": [
+      {{
+        "name": "路人甲",
+        "role": "店员/护士/邻居等",
+        "purpose": "出现目的一句话"
+      }}
+    ]
   }},
   ...
 ]

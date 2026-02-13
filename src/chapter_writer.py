@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 from typing import Dict, List, Optional
 from .utils import (OpenAIClient, load_text, load_json, save_text, 
                     ensure_dir, format_chapter_filename, calculate_max_tokens,
@@ -123,11 +124,8 @@ class ChapterWriter:
         # 获取系统提示词
         system_prompt = self.style_keeper.get_system_prompt(task_type="writing")
         
-        # 如果启用了上下文记忆，添加前情提要
-        if self.advanced_config.get('enable_context_memory', True) and prev_chapter_summary:
-            context_prompt = self.style_keeper.get_context_prompt(chapter_number)
-            if context_prompt:
-                system_prompt += "\n" + context_prompt
+        # 如果启用了上下文记忆：前情提要会通过用户提示词的 {context_prompt} 注入
+        #（避免在 system/user 两处重复注入导致提示词膨胀）
         
         # 调用API
         messages = [
@@ -138,6 +136,11 @@ class ChapterWriter:
         # 计算需要的max_tokens
         target_words = self.novel_config.get('words_per_chapter', 6000)
         max_tokens = calculate_max_tokens(target_words)
+
+        # 兼容：部分模型（如 gpt-5*）会消耗较多 reasoning tokens，导致可见输出不足
+        model_name = getattr(self.client, "model", "") or ""
+        if str(model_name).lower().startswith("gpt-5"):
+            max_tokens = min(int(max_tokens * 2), 12000)
         
         print(f"  正在生成第{chapter_number}章: {chapter_card['title']}...")
         
@@ -179,15 +182,28 @@ class ChapterWriter:
         # 格式化角色互动提示
         interactions_text = self._format_character_interactions(participating_chars)
         
-        # 构建上下文提示
+        # 构建上下文提示（来自 StyleKeeper 的章节摘要）
         context_prompt = ""
-        if prev_chapter_summary:
-            context_prompt = f"""
-## 前情回顾
-{prev_chapter_summary}
+        if self.advanced_config.get('enable_context_memory', True):
+            context_prompt = self.style_keeper.get_context_prompt(chapter_card['chapter_number'])
 
-请确保新章节与上一章保持连贯。
-"""
+        # 新字段（章卡升级后会提供；为兼容旧章卡，缺省给空值/默认提示）
+        bridge_from_prev = chapter_card.get('bridge_from_prev', '')
+        opening_strategy = chapter_card.get('opening_strategy', '')
+        ending_hook = chapter_card.get('ending_hook', '')
+
+        unresolved_threads = chapter_card.get('unresolved_threads', [])
+        if isinstance(unresolved_threads, list):
+            unresolved_threads_text = "；".join([str(x) for x in unresolved_threads if str(x).strip()]) or "（无）"
+        else:
+            unresolved_threads_text = str(unresolved_threads) if unresolved_threads else "（无）"
+
+        introduced_characters = chapter_card.get('introduced_characters', [])
+        if isinstance(introduced_characters, list) and introduced_characters:
+            introduced_names = [self.style_keeper._get_character_name(cid) for cid in introduced_characters]
+            introduced_text = "、".join(introduced_names)
+        else:
+            introduced_text = "（无）"
         
         # 填充模板
         prompt = self.prompt_template.format(
@@ -203,10 +219,89 @@ class ChapterWriter:
             style_notes=chapter_card.get('style_notes', ''),
             context_prompt=context_prompt,
             target_words=self.novel_config.get('words_per_chapter', 6000),
-            perspective=self.novel_config['narrative_style']['perspective']
+            perspective=self.novel_config['narrative_style']['perspective'],
+            bridge_from_prev=bridge_from_prev,
+            opening_strategy=opening_strategy,
+            unresolved_threads=unresolved_threads_text,
+            introduced_characters=introduced_text,
+            ending_hook=ending_hook,
         )
         
         return prompt
+
+    def _build_structured_summary(self, chapter_card: Dict, content: str) -> Dict:
+        """
+        基于章卡 + 生成正文，构建结构化摘要，用于下一章强连贯。
+        说明：不额外调用模型，尽量稳定、低成本。
+        """
+        chapter_num = int(chapter_card.get("chapter_number", 0) or 0)
+        title = chapter_card.get("title", "")
+        emotional_tone = chapter_card.get("emotional_tone", "")
+        key_events = chapter_card.get("key_events", []) or []
+        if not isinstance(key_events, list):
+            key_events = [str(key_events)]
+
+        unresolved = chapter_card.get("unresolved_threads", []) or []
+        if not isinstance(unresolved, list):
+            unresolved = [str(unresolved)]
+
+        # 参与角色（用名字存一份，便于提示词阅读）
+        participating_ids = chapter_card.get("participating_characters", []) or []
+        if not isinstance(participating_ids, list):
+            participating_ids = [str(participating_ids)]
+        cast_names = [self.style_keeper._get_character_name(cid) for cid in participating_ids]
+
+        ending_hook = chapter_card.get("ending_hook", "")
+
+        # 提取结尾画面（取最后几行非空正文，帮助下一章“承接”）
+        lines = [ln.strip() for ln in content.split("\n") if ln.strip() and not ln.strip().startswith("#")]
+        last_scene = "\n".join(lines[-4:]) if lines else ""
+
+        return {
+            "chapter_number": chapter_num,
+            "title": title,
+            "emotional_tone": emotional_tone,
+            "key_events": [str(x) for x in key_events][:8],
+            "cast": cast_names[:10],
+            "unresolved_threads": [str(x) for x in unresolved if str(x).strip()][:6],
+            "ending_hook": str(ending_hook).strip(),
+            "last_scene": last_scene[:400],
+        }
+
+    def _warn_if_character_jump(self, content: str, chapter_card: Dict):
+        """
+        轻量提示：如果正文中出现了“已知角色名”，但不在 participating_characters 中，则提醒。
+        不阻断生成，只给用户一个定位线索。
+        """
+        participating_ids = chapter_card.get("participating_characters", []) or []
+        if not isinstance(participating_ids, list):
+            participating_ids = [str(participating_ids)]
+
+        allowed_names = set(self.style_keeper._get_character_name(cid) for cid in participating_ids)
+        all_known = self.style_keeper.get_all_characters()
+        known_name_to_id = {c.get("name"): c.get("id") for c in all_known if c.get("name") and c.get("id")}
+
+        mentioned_known = []
+        for name in known_name_to_id.keys():
+            if name and name in content:
+                mentioned_known.append(name)
+
+        unexpected = [n for n in mentioned_known if n not in allowed_names]
+        if unexpected:
+            print("  ⚠ 角色连贯性提示：本章正文提到了未在章卡出场列表中的已知角色：")
+            for n in unexpected[:6]:
+                print(f"    - {n}（建议：把该角色加入章卡 participating_characters，或在正文里补足出场理由/过渡）")
+
+        # 排版提醒：过长段落
+        paragraphs = [p.strip() for p in content.split("\n\n") if p.strip() and not p.strip().startswith("#")]
+        long_paras = [p for p in paragraphs if len(p) >= 220]
+        if long_paras:
+            print(f"  ⚠ 排版提示：检测到 {min(len(long_paras), 3)} 段较长段落（建议拆成 2-3 句短段，更像番茄网文）")
+
+        # 结尾提醒：是否像“总结/日记式收尾”
+        tail = "\n".join([ln.strip() for ln in content.split("\n") if ln.strip()][-6:])
+        if re.search(r"(日记|里程碑|无疑成为|她(更)?加坚信|这一刻|值得的)$", tail):
+            print("  ⚠ 结尾提示：结尾可能偏总结/收束，建议更明确地落在“新任务/新冲突/倒计时/关键消息”的钩子上")
     
     def _format_participating_characters(self, char_ids: List[str]) -> str:
         """格式化参与角色信息"""
@@ -261,12 +356,6 @@ class ChapterWriter:
         # 保存文件
         encoding = self.output_config.get('encoding', 'utf-8')
         save_text(content, filepath, encoding)
-        
-        # 生成并保存摘要（用于后续章节的上下文）
-        if self.advanced_config.get('enable_context_memory', True):
-            summary_length = self.advanced_config.get('context_summary_length', 500)
-            summary = self.style_keeper.generate_chapter_summary(content, summary_length)
-            self.style_keeper.add_chapter_summary(chapter_number, summary)
     
     def generate_all_chapters(self, start_chapter: int = 1, 
                             end_chapter: Optional[int] = None):
@@ -317,16 +406,19 @@ class ChapterWriter:
             card = all_cards[i]
             chapter_num = card['chapter_number']
             
-            # 获取前一章摘要
-            prev_summary = None
-            if chapter_num > 1 and self.advanced_config.get('enable_context_memory', True):
-                prev_summary = self.style_keeper.chapter_summaries.get(chapter_num - 1)
-            
             # 生成内容
-            content = self.generate_chapter_content(card, prev_summary)
+            content = self.generate_chapter_content(card, None)
+
+            # 轻量提醒：角色跳跃/排版/结尾收束
+            self._warn_if_character_jump(content, card)
             
             # 保存内容
             self.save_chapter_content(chapter_num, card['title'], content)
+
+            # 生成并保存结构化摘要（用于后续章节强连贯）
+            if self.advanced_config.get('enable_context_memory', True):
+                summary = self._build_structured_summary(card, content)
+                self.style_keeper.add_chapter_summary(chapter_num, summary)
             
             pbar.update(1)
         
@@ -358,17 +450,20 @@ class ChapterWriter:
         for chapter_num in chapter_numbers:
             # 加载章卡
             card = self.load_chapter_card(chapter_num)
-            
-            # 获取前一章摘要
-            prev_summary = None
-            if chapter_num > 1 and self.advanced_config.get('enable_context_memory', True):
-                prev_summary = self.style_keeper.chapter_summaries.get(chapter_num - 1)
-            
+
             # 生成内容
-            content = self.generate_chapter_content(card, prev_summary)
+            content = self.generate_chapter_content(card, None)
+
+            # 轻量提醒：角色跳跃/排版/结尾收束
+            self._warn_if_character_jump(content, card)
             
             # 保存内容
             self.save_chapter_content(chapter_num, card['title'], content)
+
+            # 生成并保存结构化摘要（用于后续章节强连贯）
+            if self.advanced_config.get('enable_context_memory', True):
+                summary = self._build_structured_summary(card, content)
+                self.style_keeper.add_chapter_summary(chapter_num, summary)
             
             pbar.update(1)
         

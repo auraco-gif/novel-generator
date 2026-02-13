@@ -5,7 +5,7 @@
 
 import json
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any, Union
 
 
 class StyleKeeper:
@@ -39,7 +39,8 @@ class StyleKeeper:
         self.core_style_prompt = self._build_core_style_prompt()
         
         # 存储已生成章节的风格特征
-        self.chapter_summaries: Dict[int, str] = {}
+        # chapter_number -> summary (str or structured dict)
+        self.chapter_summaries: Dict[int, Union[str, Dict[str, Any]]] = {}
     
     def _convert_old_protagonist(self) -> Dict:
         """将旧版单主角转换为新版多角色格式"""
@@ -167,7 +168,7 @@ class StyleKeeper:
         
         return base_prompt
     
-    def add_chapter_summary(self, chapter_number: int, summary: str):
+    def add_chapter_summary(self, chapter_number: int, summary: Union[str, Dict[str, Any]]):
         """
         添加章节摘要（用于后续章节的上下文记忆）
         
@@ -194,13 +195,46 @@ class StyleKeeper:
         if prev_chapter not in self.chapter_summaries:
             return ""
         
+        prev_summary = self.chapter_summaries[prev_chapter]
+
+        # 格式化摘要：支持旧的纯文本摘要，也支持结构化摘要
+        if isinstance(prev_summary, dict):
+            lines = []
+            title = prev_summary.get("title", f"第{prev_chapter}章")
+            lines.append(f"- 标题：{title}")
+            tone = prev_summary.get("emotional_tone")
+            if tone:
+                lines.append(f"- 情绪基调：{tone}")
+            events = prev_summary.get("key_events") or prev_summary.get("events")
+            if isinstance(events, list) and events:
+                lines.append("- 关键事件：")
+                for e in events[:6]:
+                    lines.append(f"  - {e}")
+            cast = prev_summary.get("cast")
+            if isinstance(cast, list) and cast:
+                lines.append(f"- 主要出场：{'、'.join(cast[:8])}")
+            unresolved = prev_summary.get("unresolved_threads")
+            if isinstance(unresolved, list) and unresolved:
+                lines.append("- 未解线索/待推进：")
+                for t in unresolved[:4]:
+                    lines.append(f"  - {t}")
+            end_hook = prev_summary.get("ending_hook")
+            if end_hook:
+                lines.append(f"- 结尾钩子：{end_hook}")
+            summary_text = "\n".join(lines)
+        else:
+            summary_text = str(prev_summary)
+
         context = f"""
-## 前情提要
-以下是第{prev_chapter}章的主要内容摘要，请确保新章节与之保持连贯：
+## 前情提要（用于强连贯）
+以下是第{prev_chapter}章的结构化信息，请务必承接“结尾画面/未解点”，避免章节断裂：
 
-{self.chapter_summaries[prev_chapter]}
+{summary_text}
 
-请在创作时注意承接上一章的情节和情绪，保持故事的连贯性。
+硬性要求：
+1) 开头必须用 1-3 个短段落承接上一章最后画面/未解点，再切入本章
+2) 不得凭空引入重要人物/设定；若出现上一章未在场人物，必须交代“怎么来/为什么来”
+3) 结尾必须留钩子，推动读者读下一章（新任务/新冲突/关键消息/倒计时）
 """
         return context
     
@@ -289,6 +323,8 @@ class StyleKeeper:
         Returns:
             章节摘要
         """
+        # 兼容旧逻辑：仍提供简易摘要（仅用于没有章卡信息时的兜底）
+        # 建议：在 ChapterWriter 中优先使用“基于章卡的结构化摘要”
         # 简化版：提取主要内容，去除标题
         lines = chapter_content.split('\n')
         content_lines = [line for line in lines if line.strip() and not line.startswith('#')]

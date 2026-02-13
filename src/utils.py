@@ -141,17 +141,186 @@ class OpenAIClient:
             生成的文本
         """
         temp = temperature if temperature is not None else self.temperature
-        
+
+        def _prefer_max_completion_tokens(model_name: str) -> bool:
+            """
+            部分新模型（如 gpt-5*）在 Chat Completions 中使用 max_completion_tokens，
+            不支持 max_tokens。这里做一个保守判断，并在报错时再自动切换兜底。
+            """
+            mn = (model_name or "").lower()
+            return mn.startswith("gpt-5") or mn.startswith("o")
+
+        def _use_responses_api(model_name: str) -> bool:
+            """
+            gpt-5* 在 Chat Completions 下可能出现 content 为空、reasoning 吃满的情况。
+            对这类模型优先走 Responses API 以获得可见文本输出。
+            """
+            mn = (model_name or "").lower()
+            return mn.startswith("gpt-5")
+
+        def _messages_to_input_text(msgs: List[Dict[str, str]]) -> str:
+            parts: List[str] = []
+            for m in msgs:
+                role = m.get("role", "")
+                content = m.get("content", "")
+                if content is None:
+                    content = ""
+                parts.append(f"[{role}]\n{content}\n")
+            return "\n".join(parts).strip()
+
+        def _extract_text_from_responses(resp: Any) -> str:
+            # SDK 常见便捷字段
+            text = getattr(resp, "output_text", None)
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+
+            # 兜底遍历结构：resp.output -> [{content:[{text:...}]}]
+            output = getattr(resp, "output", None)
+            if isinstance(output, list):
+                buf: List[str] = []
+                for item in output:
+                    content = None
+                    if isinstance(item, dict):
+                        content = item.get("content")
+                    else:
+                        content = getattr(item, "content", None)
+                    if isinstance(content, list):
+                        for c in content:
+                            if isinstance(c, dict):
+                                t = c.get("text") or ""
+                            else:
+                                t = getattr(c, "text", "") or ""
+                            if t:
+                                buf.append(str(t))
+                joined = "".join(buf).strip()
+                if joined:
+                    return joined
+            return ""
+
+        current_max_tokens = max_tokens
+
         for attempt in range(self.max_retries):
             try:
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=temp,
-                    max_tokens=max_tokens
-                )
-                return response.choices[0].message.content
-            
+                # gpt-5*: 使用 Responses API，避免 content 为空的 chat.completions 行为
+                if _use_responses_api(self.model):
+                    input_text = _messages_to_input_text(messages)
+
+                    rkwargs: Dict[str, Any] = {
+                        "model": self.model,
+                        "input": input_text,
+                    }
+
+                    # Responses API 使用 max_output_tokens
+                    if current_max_tokens is not None:
+                        rkwargs["max_output_tokens"] = int(current_max_tokens)
+
+                    # gpt-5* 不支持自定义 temperature（报错里提示只支持默认 1），因此不传
+                    try:
+                        resp = self.client.responses.create(**rkwargs)
+                    except Exception as inner:
+                        # 若 max_output_tokens 不被支持，则去掉重试一次
+                        msg = str(inner)
+                        if "max_output_tokens" in msg:
+                            rkwargs.pop("max_output_tokens", None)
+                            resp = self.client.responses.create(**rkwargs)
+                        else:
+                            raise
+
+                    content = _extract_text_from_responses(resp)
+                    if content == "":
+                        dump = ""
+                        try:
+                            dump = resp.model_dump_json()
+                        except Exception:
+                            dump = repr(resp)
+                        raise Exception(f"API返回空内容（Responses API），无法继续解析。原始响应片段：{dump[:1200]}")
+
+                    return content
+
+                kwargs = {
+                    "model": self.model,
+                    "messages": messages,
+                }
+
+                # 兼容：部分模型不支持自定义 temperature（例如 gpt-5* 仅支持默认值 1）
+                # 为了避免 400，这里对这类模型直接不传 temperature（使用服务端默认）。
+                if not _prefer_max_completion_tokens(self.model):
+                    kwargs["temperature"] = temp
+                else:
+                    # 若用户显式设置了非 1 的 temperature，给出提示但不阻断
+                    if temp is not None and float(temp) != 1.0:
+                        print("⚠️  提示：当前模型不支持自定义 temperature，将使用默认值(1)。")
+
+                if current_max_tokens is not None:
+                    if _prefer_max_completion_tokens(self.model):
+                        kwargs["max_completion_tokens"] = current_max_tokens
+                    else:
+                        kwargs["max_tokens"] = current_max_tokens
+
+                try:
+                    response = self.client.chat.completions.create(**kwargs)
+                except Exception as inner:
+                    # 兼容：如果模型不支持 max_tokens，则切换为 max_completion_tokens 重试一次
+                    msg = str(inner)
+                    if max_tokens is not None and "Unsupported parameter: 'max_tokens'" in msg:
+                        kwargs.pop("max_tokens", None)
+                        kwargs["max_completion_tokens"] = max_tokens
+                        response = self.client.chat.completions.create(**kwargs)
+                    # 兼容：如果模型不支持 temperature，则移除 temperature 重试一次
+                    elif "Unsupported value: 'temperature'" in msg or "param': 'temperature'" in msg:
+                        kwargs.pop("temperature", None)
+                        response = self.client.chat.completions.create(**kwargs)
+                    else:
+                        raise
+
+                # 兼容：不同模型/版本下 content 可能为 None、字符串、或结构化列表
+                msg = response.choices[0].message
+                content = getattr(msg, "content", None)
+
+                # 有些 SDK/模型可能返回 content 为 list[dict]（如 [{"type":"text","text":"..."}]）
+                if isinstance(content, list):
+                    parts: List[str] = []
+                    for item in content:
+                        if isinstance(item, dict):
+                            txt = item.get("text") or item.get("content") or ""
+                            if txt:
+                                parts.append(str(txt))
+                        else:
+                            parts.append(str(item))
+                    content = "".join(parts)
+
+                if content is None:
+                    content = ""
+                content = str(content).strip()
+
+                if content == "":
+                    refusal = getattr(msg, "refusal", None)
+                    if refusal:
+                        raise Exception(f"模型拒绝输出（refusal）：{refusal}")
+
+                    tool_calls = getattr(msg, "tool_calls", None)
+                    if tool_calls:
+                        raise Exception(f"模型返回了 tool_calls，当前客户端未处理：{tool_calls}")
+
+                    # 某些模型可能把“推理token”消耗完导致没有可见输出（finish_reason=length）
+                    finish_reason = getattr(response.choices[0], "finish_reason", None)
+                    if finish_reason == "length" and current_max_tokens is not None and attempt < self.max_retries - 1:
+                        # 放大 completion 预算重试（尤其是 gpt-5*，reasoning_tokens 可能吞完预算）
+                        bumped = int(current_max_tokens * 1.8) + 400
+                        current_max_tokens = min(bumped, 20000)
+                        print(f"⚠️  模型输出为空且因长度截断，将放大 max_completion_tokens 重试：{current_max_tokens}")
+                        continue
+
+                    # 尽量把原始响应带出来，便于定位
+                    dump = ""
+                    try:
+                        dump = response.model_dump_json()
+                    except Exception:
+                        dump = repr(response)
+                    raise Exception(f"API返回空内容，无法继续解析。原始响应片段：{dump[:1200]}")
+
+                return content
+
             except Exception as e:
                 if attempt < self.max_retries - 1:
                     wait_time = 2 ** attempt  # 指数退避
@@ -172,35 +341,66 @@ class OpenAIClient:
         Returns:
             解析后的JSON对象
         """
-        # 在系统消息中添加JSON格式要求
+        # 在系统消息中添加JSON格式要求（尽量减少模型输出多余文本/代码块）
         if messages and messages[0]['role'] == 'system':
-            messages[0]['content'] += "\n\n请以有效的JSON格式返回结果。"
+            messages[0]['content'] += (
+                "\n\n你必须只输出 JSON（不要输出解释、不要输出Markdown代码块标记）。"
+                "\n- 输出必须是完整且可解析的 JSON"
+                "\n- 不要重复字段名（每个key只出现一次）"
+                "\n- 不要截断字符串，确保括号/引号闭合"
+            )
         else:
             messages.insert(0, {
                 'role': 'system',
-                'content': '请以有效的JSON格式返回结果。'
+                'content': (
+                    "你必须只输出 JSON（不要输出解释、不要输出Markdown代码块标记）。"
+                    "\n- 输出必须是完整且可解析的 JSON"
+                    "\n- 不要重复字段名（每个key只出现一次）"
+                    "\n- 不要截断字符串，确保括号/引号闭合"
+                )
             })
-        
-        response_text = self.chat_completion(messages, max_tokens)
-        
-        # 尝试解析JSON
-        try:
+
+        def _extract_json_text(text: str) -> str:
             # 提取JSON部分（可能包含在代码块中）
-            if '```json' in response_text:
-                json_start = response_text.find('```json') + 7
-                json_end = response_text.find('```', json_start)
-                json_text = response_text[json_start:json_end].strip()
-            elif '```' in response_text:
-                json_start = response_text.find('```') + 3
-                json_end = response_text.find('```', json_start)
-                json_text = response_text[json_start:json_end].strip()
-            else:
-                json_text = response_text.strip()
-            
-            return json.loads(json_text)
-        
-        except json.JSONDecodeError as e:
-            raise Exception(f"无法解析API返回的JSON: {str(e)}\n原始返回: {response_text}")
+            if '```json' in text:
+                json_start = text.find('```json') + 7
+                json_end = text.find('```', json_start)
+                return text[json_start:json_end].strip()
+            if '```' in text:
+                json_start = text.find('```') + 3
+                json_end = text.find('```', json_start)
+                return text[json_start:json_end].strip()
+            return text.strip()
+
+        # 第一次请求
+        response_text = self.chat_completion(messages, max_tokens)
+
+        # 尝试解析JSON（失败则自动“修复/重试”一次，主要针对截断/格式问题）
+        for repair_attempt in range(2):
+            try:
+                json_text = _extract_json_text(response_text)
+                return json.loads(json_text)
+            except json.JSONDecodeError as e:
+                if repair_attempt >= 1:
+                    raise Exception(f"无法解析API返回的JSON: {str(e)}\n原始返回: {response_text}")
+
+                # 让模型把自己刚才的内容“重新输出为完整JSON”
+                boosted = max_tokens
+                if boosted is None:
+                    boosted = 2000
+                boosted = min(4000, int(boosted * 1.6) + 200)
+
+                repair_messages = list(messages)
+                repair_messages.append({"role": "assistant", "content": response_text})
+                repair_messages.append({
+                    "role": "user",
+                    "content": (
+                        "上面的输出不是有效JSON（可能被截断/格式错误）。"
+                        "请在不改变语义的前提下，重新输出一份【完整、可解析、无代码块标记】的JSON。"
+                        "只输出JSON，不要输出任何解释。"
+                    )
+                })
+                response_text = self.chat_completion(repair_messages, boosted)
 
 
 def create_progress_bar(total: int, desc: str = "Processing") -> tqdm:
