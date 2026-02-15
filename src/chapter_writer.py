@@ -170,7 +170,7 @@ class ChapterWriter:
     
     def _build_user_prompt(self, chapter_card: Dict, 
                           prev_chapter_summary: Optional[str] = None) -> str:
-        """构建用户提示词（多角色版本）"""
+        """构建用户提示词（多角色版本，含去AI味注入）"""
         # 格式化关键事件列表
         key_events = chapter_card.get('key_events', [])
         key_events_list = '\n'.join([f"- {event}" for event in key_events])
@@ -204,6 +204,11 @@ class ChapterWriter:
             introduced_text = "、".join(introduced_names)
         else:
             introduced_text = "（无）"
+
+        # ── 去AI味注入 ──
+        forbidden_phrases = self.style_keeper.get_forbidden_phrases()
+        writing_challenge = self.style_keeper.get_random_writing_challenges(n=3)
+        recent_opening_strategies = self.style_keeper.get_recent_opening_strategies_text(n=3)
         
         # 填充模板
         prompt = self.prompt_template.format(
@@ -225,6 +230,9 @@ class ChapterWriter:
             unresolved_threads=unresolved_threads_text,
             introduced_characters=introduced_text,
             ending_hook=ending_hook,
+            forbidden_phrases=forbidden_phrases,
+            writing_challenge=writing_challenge,
+            recent_opening_strategies=recent_opening_strategies,
         )
         
         return prompt
@@ -253,7 +261,7 @@ class ChapterWriter:
 
         ending_hook = chapter_card.get("ending_hook", "")
 
-        # 提取结尾画面（取最后几行非空正文，帮助下一章“承接”）
+        # 提取结尾画面（取最后几行非空正文，帮助下一章"承接"）
         lines = [ln.strip() for ln in content.split("\n") if ln.strip() and not ln.strip().startswith("#")]
         last_scene = "\n".join(lines[-4:]) if lines else ""
 
@@ -268,11 +276,14 @@ class ChapterWriter:
             "last_scene": last_scene[:400],
         }
 
-    def _warn_if_character_jump(self, content: str, chapter_card: Dict):
+    def _post_generation_checks(self, content: str, chapter_card: Dict):
         """
-        轻量提示：如果正文中出现了“已知角色名”，但不在 participating_characters 中，则提醒。
-        不阻断生成，只给用户一个定位线索。
+        生成后综合检查：角色连贯、排版、结尾风格、以及AI味检测。
+        不阻断生成，只给用户定位线索。
         """
+        chapter_num = chapter_card.get("chapter_number", "?")
+
+        # ── 1. 角色连贯性检查 ──
         participating_ids = chapter_card.get("participating_characters", []) or []
         if not isinstance(participating_ids, list):
             participating_ids = [str(participating_ids)]
@@ -288,20 +299,67 @@ class ChapterWriter:
 
         unexpected = [n for n in mentioned_known if n not in allowed_names]
         if unexpected:
-            print("  ⚠ 角色连贯性提示：本章正文提到了未在章卡出场列表中的已知角色：")
+            print("  \u26a0 \u89d2\u8272\u8fde\u8d2f\u6027\uff1a\u672c\u7ae0\u63d0\u5230\u4e86\u672a\u5728\u7ae0\u5361\u51fa\u573a\u5217\u8868\u4e2d\u7684\u89d2\u8272\uff1a")
             for n in unexpected[:6]:
-                print(f"    - {n}（建议：把该角色加入章卡 participating_characters，或在正文里补足出场理由/过渡）")
+                print(f"    - {n}")
 
-        # 排版提醒：过长段落
+        # ── 2. 排版提醒：过长段落 ──
         paragraphs = [p.strip() for p in content.split("\n\n") if p.strip() and not p.strip().startswith("#")]
         long_paras = [p for p in paragraphs if len(p) >= 220]
         if long_paras:
-            print(f"  ⚠ 排版提示：检测到 {min(len(long_paras), 3)} 段较长段落（建议拆成 2-3 句短段，更像番茄网文）")
+            print(f"  \u26a0 \u6392\u7248\uff1a\u68c0\u6d4b\u5230 {min(len(long_paras), 5)} \u6bb5\u8f83\u957f\u6bb5\u843d")
 
-        # 结尾提醒：是否像“总结/日记式收尾”
+        # ── 3. 结尾提醒 ──
         tail = "\n".join([ln.strip() for ln in content.split("\n") if ln.strip()][-6:])
-        if re.search(r"(日记|里程碑|无疑成为|她(更)?加坚信|这一刻|值得的)$", tail):
-            print("  ⚠ 结尾提示：结尾可能偏总结/收束，建议更明确地落在“新任务/新冲突/倒计时/关键消息”的钩子上")
+        tail_patterns = [
+            r'\u65e5\u8bb0', r'\u91cc\u7a0b\u7891', r'\u65e0\u7591\u6210\u4e3a',
+            r'\u5979(\u66f4)?\u52a0\u575a\u4fe1', r'\u8fd9\u4e00\u523b',
+            r'\u503c\u5f97\u7684', r'\u6216\u8bb8.*\u5c31\u662f', r'\u4e5f\u8bb8.*\u6210\u957f'
+        ]
+        combined_tail = "|".join(tail_patterns)
+        if re.search(f"({combined_tail})$", tail):
+            print("  \u26a0 \u7ed3\u5c3e\u53ef\u80fd\u504f\u603b\u7ed3\u5f0f\uff0c\u5efa\u8bae\u843d\u5728\u94a9\u5b50\u4e0a")
+
+        # ── 4. AI味检测：禁用词扫描 ──
+        forbidden = self.style_keeper.forbidden_phrases
+        if forbidden:
+            found_forbidden = {}
+            for phrase in forbidden:
+                clean_phrase = str(phrase).split("#")[0].strip().strip('"').strip("'")
+                if not clean_phrase or len(clean_phrase) < 2:
+                    continue
+                count = content.count(clean_phrase)
+                if count > 0:
+                    found_forbidden[clean_phrase] = count
+            if found_forbidden:
+                total_hits = sum(found_forbidden.values())
+                top_offenders = sorted(found_forbidden.items(), key=lambda x: -x[1])[:8]
+                print(f"  \u26a0 AI\u5473\u68c0\u6d4b\uff1a\u53d1\u73b0 {total_hits} \u5904\u7981\u7528\u8bcd\uff1a")
+                for phrase, cnt in top_offenders:
+                    print(f"    - \u300c{phrase}\u300d x{cnt}")
+
+        # ── 5. AI味检测：排比句模式（连续4+行以同一字开头） ──
+        text_lines = [ln.strip() for ln in content.split("\n") if ln.strip() and not ln.startswith("#")]
+        streak = 1
+        for i in range(1, len(text_lines)):
+            if (text_lines[i] and text_lines[i-1]
+                    and text_lines[i][0] == text_lines[i-1][0]
+                    and len(text_lines[i]) > 5):
+                streak += 1
+                if streak >= 4:
+                    print(f"  \u26a0 AI\u5473\uff1a\u8fde\u7eed{streak}\u884c\u4ee5\u300c{text_lines[i][0]}\u300d\u5f00\u5934\uff08\u6392\u6bd4/\u91cd\u590d\uff09")
+                    break
+            else:
+                streak = 1
+
+        # ── 6. AI味检测：段尾总结模式 ──
+        summary_tail_count = 0
+        for para in paragraphs[:20]:
+            last_line = para.strip().split("\n")[-1].strip()
+            if re.search(r'(\u5979\u77e5\u9053|\u4ed6\u77e5\u9053|\u5979\u660e\u767d|\u4ed6\u660e\u767d|\u8fd9\u8ba9\u5979|\u8fd9\u8ba9\u4ed6|\u8fd9\u4e00\u523b|\u5979\u610f\u8bc6\u5230|\u4ed6\u610f\u8bc6\u5230)', last_line):
+                summary_tail_count += 1
+        if summary_tail_count >= 3:
+            print(f"  \u26a0 AI\u5473\uff1a{summary_tail_count}\u6bb5\u4ee5\u201c\u5979/\u4ed6\u77e5\u9053/\u660e\u767d/\u610f\u8bc6\u5230\u201d\u7ed3\u5c3e")
     
     def _format_participating_characters(self, char_ids: List[str]) -> str:
         """格式化参与角色信息"""
@@ -409,8 +467,14 @@ class ChapterWriter:
             # 生成内容
             content = self.generate_chapter_content(card, None)
 
-            # 轻量提醒：角色跳跃/排版/结尾收束
-            self._warn_if_character_jump(content, card)
+            # 综合检查：角色跳跃/排版/结尾/AI味
+            self._post_generation_checks(content, card)
+
+            # 记录本章使用的开头/结尾策略（避免后续章节重复）
+            self.style_keeper.record_strategy(
+                card.get('opening_strategy', ''),
+                card.get('ending_technique', card.get('ending_hook', ''))
+            )
             
             # 保存内容
             self.save_chapter_content(chapter_num, card['title'], content)
@@ -454,8 +518,14 @@ class ChapterWriter:
             # 生成内容
             content = self.generate_chapter_content(card, None)
 
-            # 轻量提醒：角色跳跃/排版/结尾收束
-            self._warn_if_character_jump(content, card)
+            # 综合检查：角色跳跃/排版/结尾/AI味
+            self._post_generation_checks(content, card)
+
+            # 记录本章使用的开头/结尾策略
+            self.style_keeper.record_strategy(
+                card.get('opening_strategy', ''),
+                card.get('ending_technique', card.get('ending_hook', ''))
+            )
             
             # 保存内容
             self.save_chapter_content(chapter_num, card['title'], content)

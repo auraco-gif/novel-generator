@@ -5,6 +5,7 @@
 
 import json
 import os
+import random
 from typing import Dict, List, Optional, Any, Union
 
 
@@ -35,6 +36,15 @@ class StyleKeeper:
         self.plot_arc = self.novel_config['plot_arc']
         self.style_examples = self.novel_config.get('style_examples', '')
         
+        # 去AI味相关配置
+        self.author_voice = self.narrative_style.get('author_voice', '').strip()
+        self.forbidden_phrases: List[str] = self.narrative_style.get('forbidden_phrases', [])
+        self.writing_techniques_pool: List[str] = self.narrative_style.get('writing_techniques_pool', [])
+        
+        # 策略历史追踪（开头/结尾技法多样化）
+        self.used_opening_strategies: List[str] = []
+        self.used_ending_techniques: List[str] = []
+        
         # 构建核心风格提示词
         self.core_style_prompt = self._build_core_style_prompt()
         
@@ -61,7 +71,19 @@ class StyleKeeper:
     def _build_core_style_prompt(self) -> str:
         """构建核心风格系统提示词（支持多角色）"""
         
-        prompt = """你是一位专业的小说作家，正在创作一部长篇小说。请严格遵守以下设定：
+        # 使用 author_voice 替代泛泛的"你是一位专业的小说作家"
+        if self.author_voice:
+            prompt = f"""{self.author_voice}
+
+你正在创作一部长篇小说。请严格遵守以下设定：
+
+## 角色设定
+"""
+        else:
+            prompt = """你是一位经验丰富的网文作者，擅长写出有节奏感、有辨识度的文字。
+你讨厌AI腔——那种什么都写得"正确"但毫无个性的文字。你的文字要有棱角、有脾气。
+
+你正在创作一部长篇小说。请严格遵守以下设定：
 
 ## 角色设定
 """
@@ -238,6 +260,64 @@ class StyleKeeper:
 """
         return context
     
+    # ──────────────────────────────────────────────
+    # 去AI味 & 多样化策略方法
+    # ──────────────────────────────────────────────
+
+    def get_forbidden_phrases(self) -> str:
+        """
+        格式化禁用词/禁用句式列表，供写作提示词注入。
+        """
+        if not self.forbidden_phrases:
+            return "（未配置禁用词列表）"
+        lines = []
+        for phrase in self.forbidden_phrases:
+            lines.append(f"- ❌ {phrase}")
+        return "\n".join(lines)
+
+    def get_random_writing_challenges(self, n: int = 2) -> str:
+        """
+        从写作技法池中随机抽取 n 个挑战，格式化后返回。
+        每次调用结果不同，保证章与章之间有变化。
+        """
+        if not self.writing_techniques_pool:
+            return "（未配置写作技法池）"
+        pool = list(self.writing_techniques_pool)
+        pick_count = min(n, len(pool))
+        selected = random.sample(pool, pick_count)
+        lines = [f"{i+1}. {tech}" for i, tech in enumerate(selected)]
+        return "\n".join(lines)
+
+    def record_strategy(self, opening: str, ending: str):
+        """
+        记录本章使用的开头策略和结尾技法，用于后续章节避免重复。
+        只保留最近 5 条记录。
+        """
+        if opening and opening.strip():
+            self.used_opening_strategies.append(opening.strip())
+            if len(self.used_opening_strategies) > 5:
+                self.used_opening_strategies = self.used_opening_strategies[-5:]
+        if ending and ending.strip():
+            self.used_ending_techniques.append(ending.strip())
+            if len(self.used_ending_techniques) > 5:
+                self.used_ending_techniques = self.used_ending_techniques[-5:]
+
+    def get_recent_strategies(self, n: int = 3) -> Dict[str, str]:
+        """
+        返回最近 n 章使用过的开头和结尾策略，供提示词注入以避免重复。
+        """
+        recent_openings = self.used_opening_strategies[-n:] if self.used_opening_strategies else []
+        recent_endings = self.used_ending_techniques[-n:] if self.used_ending_techniques else []
+        return {
+            "recent_openings": "、".join(recent_openings) if recent_openings else "（无历史记录）",
+            "recent_endings": "、".join(recent_endings) if recent_endings else "（无历史记录）",
+        }
+
+    def get_recent_opening_strategies_text(self, n: int = 3) -> str:
+        """返回最近 n 章开头策略的简洁文本，供 chapter_write 模板使用"""
+        recent = self.used_opening_strategies[-n:] if self.used_opening_strategies else []
+        return "、".join(recent) if recent else "（暂无——本章可自由选择）"
+
     def _get_character_name(self, char_id: str) -> str:
         """根据角色ID获取角色名称"""
         for char in self.characters.get('protagonists', []):

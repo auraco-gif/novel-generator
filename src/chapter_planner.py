@@ -80,36 +80,27 @@ class ChapterPlanner:
         print("正在调用OpenAI API生成章卡...")
         
         # 计算 max_tokens（不同模型的 completion 上限不同）
-        # 章卡字段变多后，每章需要更多输出预算；避免被截断导致 JSON 解析失败
-        per_chapter_tokens = 900  # 经验值：含 bridge/opening/hook/threads 等字段
+        per_chapter_tokens = 900
         requested_tokens = self.novel_config['total_chapters'] * per_chapter_tokens
 
-        # 模型上限（保守策略：gpt-4* 维持 4k，gpt-5* 允许更高，减少“只推理不输出”）
         model_name = getattr(self.client, "model", "") or ""
         model_lower = model_name.lower()
         if model_lower.startswith("gpt-4"):
             completion_limit = 4000
         else:
-            # 对 gpt-5* / 其他模型，给更高上限；仍建议分批 3-5 章避免超长输出
             completion_limit = 12000
 
-        # 小批次也给足预算（否则容易在字符串中途被截断）
         max_tokens = min(max(requested_tokens, 1600), completion_limit)
         
-        # 如果章节数量过多，给出警告
         if self.novel_config['total_chapters'] > 5 and requested_tokens > 4000:
-            print(f"⚠️  警告：本批章节数({self.novel_config['total_chapters']})较多，章卡字段较丰富，输出可能被截断。")
-            print(f"   建议：1) 将章卡分批改为每批 3-5 章，例如：--start 11 --end 15")
-            print(f"        2) 或改用更大上下文/更稳 JSON 的模型")
+            print(f"⚠️  警告：本批章节数({self.novel_config['total_chapters']})较多，建议分批 3-5 章")
         
         try:
-            
             chapter_cards = self.client.chat_completion_with_json(
                 messages=messages,
                 max_tokens=max_tokens
             )
             
-            # 验证返回的数据
             if isinstance(chapter_cards, list):
                 print(f"✓ 成功生成 {len(chapter_cards)} 个章卡")
                 return chapter_cards
@@ -125,9 +116,11 @@ class ChapterPlanner:
         chapter_number: int,
         total_chapters: int,
         prev_card: Optional[Dict[str, Any]] = None,
+        recent_opening_strategies: Optional[List[str]] = None,
+        recent_ending_techniques: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
-        逐章生成单个章卡（更稳：避免一次输出长数组导致截断/重复字段/JSON损坏）
+        逐章生成单个章卡（含策略多样化约束）。
         """
         characters_info = self._format_characters_info()
         relationships_info = self._format_relationships_info()
@@ -137,59 +130,64 @@ class ChapterPlanner:
 
         prev_hint = ""
         if prev_card:
-            prev_hint = f"""
-### 上一章章卡摘要（用于承接）
-- 上一章标题：{prev_card.get('title', '')}
-- 上一章结尾钩子：{prev_card.get('ending_hook', '')}
-- 上一章未解线索：{prev_card.get('unresolved_threads', [])}
-"""
+            prev_hint = (
+                "### 上一章章卡摘要（用于承接）\n"
+                f"- 上一章标题：{prev_card.get('title', '')}\n"
+                f"- 上一章结尾钩子：{prev_card.get('ending_hook', '')}\n"
+                f"- 上一章未解线索：{prev_card.get('unresolved_threads', [])}\n"
+                f"- 上一章开头策略：{prev_card.get('opening_strategy', '')}\n"
+                f"- 上一章结尾技法：{prev_card.get('ending_technique', '')}\n"
+            )
 
-        user_prompt = f"""
-你正在为一部小说生成“单章章卡”。这是第 {chapter_number} 章（全书共 {total_chapters} 章）。
+        # 构建策略多样化提示
+        diversity_hint = ""
+        if recent_opening_strategies:
+            recent_open_text = "、".join(recent_opening_strategies[-3:])
+            diversity_hint += f"\n**最近3章已使用的开头策略**：{recent_open_text}——本章必须选择不同的类型。"
+        if recent_ending_techniques:
+            recent_end_text = "、".join(recent_ending_techniques[-3:])
+            diversity_hint += f"\n**最近3章已使用的结尾技法**：{recent_end_text}——本章必须选择不同的类型。"
+        if not diversity_hint:
+            diversity_hint = "（自由选择）"
 
-## 小说基本信息
-### 主要角色
-{characters_info}
-
-### 角色关系
-{relationships_info}
-
-### 整体剧情（总纲）
-{self.novel_config.get('plot_arc','')}
-
-### 叙事风格
-{style_desc}
-
-### 章节标题风格
-{chapter_title_style}
-
-{prev_hint}
-
-## 任务要求（只生成本章）
-只输出一个 JSON 对象（不是数组），字段必须包含并且每个字段只出现一次：
-- chapter_number (必须等于 {chapter_number})
-- title
-- plot_summary (不超过 250 字)
-- scene_description
-- character_state
-- emotional_tone
-- key_events (数组，3-5条)
-- style_notes
-- participating_characters (角色ID数组)
-- bridge_from_prev (1-3句，承接上一章结尾画面/未解点)
-- opening_strategy (从：对话/动作/系统提示/群聊/内心OS/反常识 中选一种并说明怎么开场)
-- ending_hook (1-2句，强钩子，推动读者看下一章；避免总结式)
-- unresolved_threads (数组，1-3条)
-- introduced_characters (数组，可为空)
-- introduced_character_notes (对象，可为空)
-- continuity_guardrails (数组，1-3条硬约束)
-- introduced_npcs (数组，可为空；NPC需包含 name/role/purpose)
-
-硬性规则：
-1) 只输出 JSON，不要输出任何解释，不要输出 ```json 代码块标记
-2) 不要重复字段名
-3) 不要截断字符串，确保引号/括号闭合
-"""
+        user_prompt = (
+            f"你正在为一部小说生成单章章卡。这是第 {chapter_number} 章（全书共 {total_chapters} 章）。\n\n"
+            f"## 小说基本信息\n"
+            f"### 主要角色\n{characters_info}\n\n"
+            f"### 角色关系\n{relationships_info}\n\n"
+            f"### 整体剧情（总纲）\n{self.novel_config.get('plot_arc','')}\n\n"
+            f"### 叙事风格\n{style_desc}\n\n"
+            f"### 章节标题风格\n{chapter_title_style}\n\n"
+            f"{prev_hint}\n\n"
+            f"## 任务要求（只生成本章）\n"
+            f"只输出一个 JSON 对象（不是数组），字段必须包含并且每个字段只出现一次：\n"
+            f"- chapter_number (必须等于 {chapter_number})\n"
+            f"- title\n"
+            f"- plot_summary (不超过 250 字)\n"
+            f"- scene_description\n"
+            f"- character_state\n"
+            f"- emotional_tone\n"
+            f"- key_events (数组，3-5条；至少1条是意料之外的生活碎片而非主线必需)\n"
+            f"- style_notes (包含至少1条具体的反AI提示，如'本章禁止用仿佛/不禁'或'用动作代替心理描写')\n"
+            f"- participating_characters (角色ID数组)\n"
+            f"- bridge_from_prev (1-3句，承接上一章结尾画面/未解点)\n"
+            f"- opening_strategy：从以下12种中选一种并写清楚怎么开场{diversity_hint}：\n"
+            f"    对话开场 / 动作开场 / 系统提示开场 / 群聊消息开场 / 内心OS开场 / 反常识开场 /\n"
+            f"    环境声音感官开场 / 物品特写开场 / 时间跳跃开场 / 他人视角开场 / 蒙太奇快闪开场 / 静默开场\n"
+            f"- ending_hook (1-2句，强钩子，推动读者看下一章；避免总结式)\n"
+            f"- ending_technique：从以下9种中选一种{diversity_hint}：\n"
+            f"    悬念断句 / 反转揭示 / 情绪高点定格 / 话说一半 / 系统突袭 / 别人的一句话 / 画面定格 / 反差静默 / 倒计时数字\n"
+            f"- unresolved_threads (数组，1-3条)\n"
+            f"- introduced_characters (数组，可为空)\n"
+            f"- introduced_character_notes (对象，可为空)\n"
+            f"- continuity_guardrails (数组，1-3条硬约束)\n"
+            f"- introduced_npcs (数组，可为空；NPC需包含 name/role/purpose)\n\n"
+            f"硬性规则：\n"
+            f"1) 只输出 JSON，不要输出任何解释，不要输出 ```json 代码块标记\n"
+            f"2) 不要重复字段名\n"
+            f"3) 不要截断字符串，确保引号/括号闭合\n"
+            f"4) opening_strategy 和 ending_technique 连续3章不得重复同一类型\n"
+        )
 
         system_prompt = self.style_keeper.get_system_prompt(task_type="planning")
         messages = [
@@ -306,6 +304,12 @@ class ChapterPlanner:
             print(f"\n第{card['chapter_number']:02d}章: {card['title']}")
             print(f"  剧情: {card['plot_summary'][:60]}...")
             print(f"  基调: {card['emotional_tone']}")
+            opening = card.get('opening_strategy', '')
+            ending_tech = card.get('ending_technique', '')
+            if opening:
+                print(f"  开头: {str(opening)[:50]}...")
+            if ending_tech:
+                print(f"  结尾技法: {str(ending_tech)[:50]}")
         
         if len(chapter_cards) > 5:
             print(f"\n... 共 {len(chapter_cards)} 章 ...")
@@ -322,7 +326,7 @@ class ChapterPlanner:
         Returns:
             是否验证通过
         """
-        # 基础必需字段（保持向后兼容：旧章卡至少要有这些）
+        # 基础必需字段
         required_fields = [
             'chapter_number',
             'title',
@@ -350,17 +354,18 @@ class ChapterPlanner:
                 print(f"✗ 第{i}章章卡缺少字段: {', '.join(missing_fields)}")
                 return False
 
-            # 兼容新字段：缺失时补默认值（不影响旧配置/旧章卡）
+            # 兼容新字段：缺失时补默认值
             card.setdefault('bridge_from_prev', '')
             card.setdefault('opening_strategy', '')
             card.setdefault('ending_hook', '')
+            card.setdefault('ending_technique', '')
             card.setdefault('unresolved_threads', [])
             card.setdefault('introduced_characters', [])
             card.setdefault('introduced_character_notes', {})
             card.setdefault('continuity_guardrails', [])
             card.setdefault('introduced_npcs', [])
 
-            # 规范化类型，避免后续写作阶段读取异常
+            # 规范化类型
             if not isinstance(card.get('key_events', []), list):
                 card['key_events'] = [str(card['key_events'])]
             if not isinstance(card.get('participating_characters', []), list):
@@ -381,7 +386,7 @@ class ChapterPlanner:
                 print(f"✗ 第{i}章章卡的编号错误: {card['chapter_number']}")
                 return False
 
-            # 简单一致性检查：introduced_characters 应该是 participating_characters 的子集
+            # 一致性检查
             introduced = set(card.get('introduced_characters', []) or [])
             participating = set(card.get('participating_characters', []) or [])
             if introduced and not introduced.issubset(participating):
@@ -397,17 +402,7 @@ def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper,
                             start_chapter: int = 1, 
                             end_chapter: int = None) -> List[Dict]:
     """
-    生成并保存章卡的便捷函数
-    
-    Args:
-        config: 配置字典
-        style_keeper: 风格管理器
-        openai_client: OpenAI客户端
-        start_chapter: 起始章节（默认为1）
-        end_chapter: 结束章节（默认为总章数）
-        
-    Returns:
-        章卡列表
+    生成并保存章卡的便捷函数（含策略多样化追踪）
     """
     original_total = config['novel']['total_chapters']
 
@@ -423,11 +418,30 @@ def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper,
 
     planner = ChapterPlanner(config, style_keeper, openai_client)
 
-    # 逐章生成更稳：每章输出一个 JSON 对象，避免长数组截断/重复字段
+    # 逐章生成
     chapter_cards: List[Dict] = []
     cards_dir = config['output']['chapter_cards_dir']
     encoding = config['output']['encoding']
     ensure_dir(cards_dir)
+
+    # 收集最近的开头/结尾策略（从已有章卡中读取）
+    recent_openings: List[str] = []
+    recent_endings: List[str] = []
+
+    # 先从之前已存在的章卡中提取策略历史
+    for prev_ch in range(max(1, start_chapter - 3), start_chapter):
+        prev_path = os.path.join(cards_dir, f"chapter_{prev_ch:02d}.json")
+        if os.path.exists(prev_path):
+            try:
+                old_card = load_json(prev_path, encoding=encoding)
+                opening = old_card.get('opening_strategy', '')
+                if opening:
+                    recent_openings.append(str(opening).split("：")[0].split(":")[0].strip())
+                ending_tech = old_card.get('ending_technique', '')
+                if ending_tech:
+                    recent_endings.append(str(ending_tech).strip())
+            except Exception:
+                pass
 
     for ch in range(start_chapter, end_chapter + 1):
         prev_card = None
@@ -439,8 +453,25 @@ def generate_and_save_cards(config: Dict, style_keeper: StyleKeeper,
                 prev_card = None
 
         print(f"正在生成第{ch}章章卡...")
-        card = planner.generate_single_chapter_card(chapter_number=ch, total_chapters=original_total, prev_card=prev_card)
+        card = planner.generate_single_chapter_card(
+            chapter_number=ch,
+            total_chapters=original_total,
+            prev_card=prev_card,
+            recent_opening_strategies=recent_openings[-3:] if recent_openings else None,
+            recent_ending_techniques=recent_endings[-3:] if recent_endings else None,
+        )
         chapter_cards.append(card)
+
+        # 更新策略历史
+        opening = card.get('opening_strategy', '')
+        if opening:
+            recent_openings.append(str(opening).split("：")[0].split(":")[0].strip())
+        ending_tech = card.get('ending_technique', '')
+        if ending_tech:
+            recent_endings.append(str(ending_tech).strip())
+
+        # 同步记录到 style_keeper（供后续写章时使用）
+        style_keeper.record_strategy(opening, ending_tech)
     
     # 保存章卡（单独保存）
     for card in chapter_cards:
